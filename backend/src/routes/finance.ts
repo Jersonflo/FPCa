@@ -3,7 +3,9 @@ import { supabase } from '../lib/supabase'
 import { pick } from '../lib/config'
 
 const CARD_FIELDS = ['name', 'bank', 'last_four', 'type', 'credit_limit', 'balance', 'color'] as const
-const TX_FIELDS = ['amount', 'description', 'date', 'type', 'category', 'card_id', 'to_card_id'] as const
+const TX_FIELDS = ['amount', 'description', 'date', 'type', 'category', 'card_id', 'to_card_id', 'recurring_id'] as const
+const RECURRING_FIELDS = ['name', 'kind', 'amount', 'category', 'pay_day', 'card_id', 'domain', 'active'] as const
+const RECURRING_KINDS = ['EXPENSE', 'SUBSCRIPTION']
 const GOAL_FIELDS = ['name', 'target', 'current', 'deadline', 'color'] as const
 const TX_TYPES = ['INCOME', 'FIXED', 'VARIABLE', 'SAVINGS', 'TRANSFER']
 
@@ -22,10 +24,31 @@ function validMonth(year: number, month: number) {
 function cleanTx(body: Record<string, unknown>) {
   if (body.card_id === '') body.card_id = null
   if (body.to_card_id === '') body.to_card_id = null
+  if (body.recurring_id === '') body.recurring_id = null
   // El destino solo tiene sentido en transferencias
   if (body.type && body.type !== 'TRANSFER' && 'to_card_id' in body) body.to_card_id = null
   if (body.amount !== undefined) body.amount = Math.abs(Number(body.amount))
   return body
+}
+
+/** Normaliza y valida un gasto mensual / suscripción. Devuelve un mensaje si algo no cuadra. */
+function cleanRecurring(body: Record<string, unknown>, partial: boolean) {
+  if (typeof body.name === 'string') body.name = body.name.trim()
+  if (body.card_id === '') body.card_id = null
+  if (body.amount !== undefined) body.amount = Math.abs(Number(body.amount) || 0)
+  if (body.pay_day === '' || body.pay_day === null) body.pay_day = null
+  else if (body.pay_day !== undefined) body.pay_day = Math.round(Number(body.pay_day))
+  if (typeof body.domain === 'string') {
+    // Acepta "https://www.netflix.com/co/" y lo deja en "netflix.com"
+    const d = body.domain.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '').split(/[/?#]/)[0]
+    body.domain = d || null
+  }
+  if (!partial && !body.name) return 'name es requerido'
+  if (body.name === '') return 'name no puede estar vacío'
+  if (body.kind !== undefined && !RECURRING_KINDS.includes(body.kind as string)) return 'kind inválido'
+  const day = body.pay_day as number | null | undefined
+  if (day != null && !(Number.isInteger(day) && day >= 1 && day <= 31)) return 'pay_day debe estar entre 1 y 31'
+  return null
 }
 
 /** Una transferencia necesita origen y destino distintos */
@@ -285,6 +308,61 @@ export async function financeRoutes(app: FastifyInstance) {
       await syncCardBalances(null, tx)
     }
     return data
+  })
+
+  // ─── GASTOS MENSUALES Y SUSCRIPCIONES ─────────────────────────
+  // Con ?year=&month= cada ítem trae `payments`: lo que ya se pagó ese mes.
+  app.get('/recurring', async (req, reply) => {
+    const { year, month } = req.query as { year?: string; month?: string }
+    const { data, error } = await supabase
+      .from('recurring_expenses')
+      .select('*')
+      .order('pay_day', { ascending: true, nullsFirst: false })
+      .order('created_at')
+    if (error) return reply.status(500).send({ error: error.message })
+
+    let payments: { id: string; recurring_id: string; amount: number; date: string; card_id: string | null }[] = []
+    if (year && month && validMonth(Number(year), Number(month)) && data?.length) {
+      const { start, end } = monthRange(Number(year), Number(month))
+      const { data: txs, error: tErr } = await supabase
+        .from('transactions')
+        .select('id, recurring_id, amount, date, card_id')
+        .in('recurring_id', data.map((r) => r.id))
+        .gte('date', start)
+        .lte('date', end)
+      if (tErr) return reply.status(500).send({ error: tErr.message })
+      payments = txs || []
+    }
+    return (data || []).map((r) => ({ ...r, payments: payments.filter((p) => p.recurring_id === r.id) }))
+  })
+
+  app.post('/recurring', async (req, reply) => {
+    const body = pick(req.body, RECURRING_FIELDS)
+    const err = cleanRecurring(body, false)
+    if (err) return reply.status(400).send({ error: err })
+    if (!body.category) body.category = body.kind === 'SUBSCRIPTION' ? 'Suscripciones' : 'Servicios'
+    const { data, error } = await supabase.from('recurring_expenses').insert(body).select().single()
+    if (error) return reply.status(500).send({ error: error.message })
+    return reply.status(201).send(data)
+  })
+
+  app.put('/recurring/:id', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const body = pick(req.body, RECURRING_FIELDS)
+    const err = cleanRecurring(body, true)
+    if (err) return reply.status(400).send({ error: err })
+    if (body.category === '') delete body.category
+    const { data, error } = await supabase.from('recurring_expenses').update(body).eq('id', id).select().single()
+    if (error) return reply.status(500).send({ error: error.message })
+    return data
+  })
+
+  // Los pagos ya registrados se conservan (su recurring_id queda en null)
+  app.delete('/recurring/:id', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const { error } = await supabase.from('recurring_expenses').delete().eq('id', id)
+    if (error) return reply.status(500).send({ error: error.message })
+    return { success: true }
   })
 
   // ─── PRESUPUESTOS POR CATEGORÍA ───────────────────────────────

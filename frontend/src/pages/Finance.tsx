@@ -6,16 +6,19 @@ import {
 } from 'recharts'
 import {
   CreditCard, TrendingUp, TrendingDown, Target, Plus, ChevronLeft, ChevronRight,
-  PiggyBank, Wallet, Settings2, AlertTriangle,
+  PiggyBank, Wallet, AlertTriangle, Check, CalendarClock,
 } from 'lucide-react'
-import { api, formatCOP, formatDate } from '../lib/api'
+import { api, formatCOP, formatDate, parseDateKey, toDateKey } from '../lib/api'
 import {
   CHART_COLORS, MONTHS_SHORT, TX_TYPES, monthsUntil,
-  type Budget, type FinanceCard, type Goal, type Stats, type Transaction, type TrendPoint, type TxType,
+  type FinanceCard, type Goal, type Recurring, type RecurringKind, type Stats, type Transaction, type TrendPoint, type TxType,
 } from '../lib/finance'
+import { dueDateKey } from '../lib/subscriptions'
 import { Card, ProgressBar } from '../components/ui'
 import AnimatedNumber from '../components/AnimatedNumber'
-import { BudgetsModal, CardModal, ContributeModal, GoalModal, PayCardModal, TransactionModal } from '../components/FinanceModals'
+import AppIcon from '../components/AppIcon'
+import { CardModal, ContributeModal, GoalModal, PayCardModal, TransactionModal } from '../components/FinanceModals'
+import { RecurringModal } from '../components/RecurringModal'
 
 const compact = (v: number) =>
   new Intl.NumberFormat('es-CO', { notation: 'compact', maximumFractionDigits: 1 }).format(v)
@@ -26,13 +29,45 @@ const tooltipStyle = {
 }
 
 type ModalState =
-  | { kind: 'tx'; tx?: Transaction }
+  | { kind: 'tx'; tx?: Transaction; preset?: Recurring; date?: string }
   | { kind: 'card'; card?: FinanceCard }
   | { kind: 'pay'; card: FinanceCard }
   | { kind: 'goal'; goal?: Goal }
   | { kind: 'contribute'; goal: Goal }
-  | { kind: 'budgets' }
+  | { kind: 'recurring'; item?: Recurring; recurringKind?: RecurringKind }
   | null
+
+/** Estado de pago de un gasto mensual en el mes que se está viendo */
+type DueInfo = {
+  paid: boolean
+  paidAmount: number
+  dueKey: string | null
+  /** Días hasta el pago (negativo = vencido). Solo en el mes actual. */
+  days: number | null
+}
+
+function dueInfo(r: Recurring, year: number, month: number, todayKey: string, isCurrentMonth: boolean): DueInfo {
+  const payments = r.payments || []
+  const dueKey = r.pay_day ? dueDateKey(year, month, r.pay_day) : null
+  const days = dueKey && isCurrentMonth
+    ? Math.round((parseDateKey(dueKey).getTime() - parseDateKey(todayKey).getTime()) / 86_400_000)
+    : null
+  return { paid: payments.length > 0, paidAmount: payments.reduce((s, p) => s + Number(p.amount), 0), dueKey, days }
+}
+
+function DueBadge({ info, pastMonth }: { info: DueInfo; pastMonth: boolean }) {
+  if (info.paid) {
+    return <span className="inline-flex items-center gap-1 text-[11px] text-[#98ffe8]"><Check size={12} /> Pagado</span>
+  }
+  if (info.days !== null) {
+    if (info.days < 0) return <span className="text-[11px] text-[#ff8fb1]">Vencido hace {-info.days} d</span>
+    if (info.days === 0) return <span className="text-[11px] text-[#f5c97a]">Vence hoy</span>
+    if (info.days <= 3) return <span className="text-[11px] text-[#f5c97a]">En {info.days} d</span>
+    return <span className="text-[11px] text-gray-500">En {info.days} días</span>
+  }
+  if (pastMonth) return <span className="text-[11px] text-gray-500">Sin pagar</span>
+  return <span className="text-[11px] text-gray-500">Pendiente</span>
+}
 
 export default function FinancePage() {
   const qc = useQueryClient()
@@ -63,7 +98,12 @@ export default function FinancePage() {
   })
   const { data: cards = [] } = useQuery<FinanceCard[]>({ queryKey: ['finance', 'cards'], queryFn: () => api.get('/api/finance/cards') })
   const { data: goals = [] } = useQuery<Goal[]>({ queryKey: ['finance', 'goals'], queryFn: () => api.get('/api/finance/goals') })
-  const { data: budgets = [] } = useQuery<Budget[]>({ queryKey: ['finance', 'budgets'], queryFn: () => api.get('/api/finance/budgets') })
+  const { data: recurring = [], isError: recurringError } = useQuery<Recurring[]>({
+    queryKey: ['finance', 'recurring', year, month],
+    queryFn: () => api.get(`/api/finance/recurring?year=${year}&month=${month}`),
+    retry: false,
+  })
+  const [showInactive, setShowInactive] = useState(false)
 
   const refresh = () => qc.invalidateQueries({ queryKey: ['finance'] })
 
@@ -88,10 +128,59 @@ export default function FinancePage() {
   const visibleTx = typeFilter ? transactions.filter((t) => t.type === typeFilter) : transactions
   const totalDebt = cards.filter((c) => c.type === 'CREDIT').reduce((s, c) => s + Number(c.balance || 0), 0)
   const totalCash = cards.filter((c) => c.type === 'DEBIT').reduce((s, c) => s + Number(c.balance || 0), 0)
-  const budgetRows = budgets
-    .map((b) => ({ ...b, spent: byCategory[b.category] || 0 }))
-    .sort((a, b) => b.spent / b.amount - a.spent / a.amount)
-  const overBudget = budgetRows.filter((b) => b.spent > b.amount).length
+  // ─── Gastos mensuales y suscripciones del mes visto ───
+  const todayKey = toDateKey(now)
+  const viewedKey = `${year}-${String(month).padStart(2, '0')}`
+  const pastMonth = viewedKey < todayKey.slice(0, 7)
+  const activeRecurring = recurring.filter((r) => r.active).sort((a, b) => (a.pay_day ?? 99) - (b.pay_day ?? 99))
+  const withDue = activeRecurring.map((r) => ({ r, info: dueInfo(r, year, month, todayKey, isCurrentMonth) }))
+  const monthlyExpenses = withDue.filter((x) => x.r.kind === 'EXPENSE')
+  const subscriptions = withDue.filter((x) => x.r.kind === 'SUBSCRIPTION')
+  const inactiveSubs = recurring.filter((r) => !r.active && r.kind === 'SUBSCRIPTION')
+  const committed = activeRecurring.reduce((s, r) => s + Number(r.amount || 0), 0)
+  const paidTotal = withDue.reduce((s, x) => s + (x.info.paid ? x.info.paidAmount : 0), 0)
+  const pendingRows = withDue
+    .filter((x) => !x.info.paid)
+    .sort((a, b) => (a.info.dueKey || '9999').localeCompare(b.info.dueKey || '9999'))
+  const pendingTotal = pendingRows.reduce((s, x) => s + Number(x.r.amount || 0), 0)
+  const overdue = pendingRows.filter((x) => x.info.days !== null && x.info.days < 0).length
+  const subsMonthly = subscriptions.reduce((s, x) => s + Number(x.r.amount || 0), 0)
+
+  /** Abre el formulario de movimiento listo para pagar este gasto mensual */
+  const payRecurring = (r: Recurring) => {
+    const date = isCurrentMonth ? todayKey : r.pay_day ? dueDateKey(year, month, r.pay_day) : `${viewedKey}-01`
+    setModal({ kind: 'tx', preset: r, date })
+  }
+
+  const recurringRow = ({ r, info }: { r: Recurring; info: DueInfo }) => {
+    const card = cards.find((c) => c.id === r.card_id)
+    return (
+      <div key={r.id} className="flex items-center gap-3 py-2.5">
+        <button onClick={() => setModal({ kind: 'recurring', item: r })} className="flex items-center gap-3 min-w-0 flex-1 text-left group">
+          <AppIcon domain={r.domain} name={r.name} size={34} />
+          <div className="min-w-0">
+            <p className="text-sm text-white truncate group-hover:text-indigo-300">{r.name}</p>
+            <p className="text-xs text-gray-500 truncate">
+              {r.pay_day ? `Día ${r.pay_day}` : 'Sin fecha'}
+              {card && ` · ${card.name}`}
+            </p>
+          </div>
+        </button>
+        <div className="text-right shrink-0">
+          <p className="text-sm text-gray-100">{formatCOP(info.paid ? info.paidAmount : r.amount)}</p>
+          <DueBadge info={info} pastMonth={pastMonth} />
+        </div>
+        {!info.paid && (
+          <button
+            onClick={() => payRecurring(r)}
+            className="shrink-0 text-[11px] font-medium px-2.5 py-1 rounded-full border border-gray-700 text-gray-200 hover:bg-white/[0.06] hover:border-gray-600 transition-colors"
+          >
+            Pagar
+          </button>
+        )}
+      </div>
+    )
+  }
 
   const rule = stats?.rule_50_30_20
   const ruleRows = [
@@ -227,49 +316,112 @@ export default function FinancePage() {
           )}
         </Card>
 
-        {/* Presupuestos */}
+        {/* Pagos del mes (gastos mensuales + suscripciones) */}
         <Card
           title={
             <span className="flex items-center gap-2">
-              Presupuesto del mes
-              {overBudget > 0 && (
-                <span className="inline-flex items-center gap-1 text-[10px] normal-case tracking-normal text-[#ff8fb1]"><AlertTriangle size={11} /> {overBudget} excedido{overBudget > 1 ? 's' : ''}</span>
+              Pagos del mes
+              {overdue > 0 && (
+                <span className="inline-flex items-center gap-1 text-[10px] normal-case tracking-normal text-[#ff8fb1]"><AlertTriangle size={11} /> {overdue} vencido{overdue > 1 ? 's' : ''}</span>
               )}
             </span>
           }
-          action={
-            <button onClick={() => setModal({ kind: 'budgets' })} className="text-xs text-indigo-400 hover:text-indigo-300 inline-flex items-center gap-1">
-              <Settings2 size={13} /> Editar
-            </button>
-          }
         >
-          {budgetRows.length === 0 ? (
+          {recurringError ? (
+            <p className="text-xs text-gray-500 py-6 text-center">Ejecuta la migración de gastos mensuales en Supabase para activar esta sección.</p>
+          ) : activeRecurring.length === 0 ? (
             <div className="text-center py-6">
-              <p className="text-xs text-gray-500 mb-2">Ponle un tope mensual a tus categorías (restaurantes, ropa…).</p>
-              <button onClick={() => setModal({ kind: 'budgets' })} className="text-xs text-indigo-400 hover:text-indigo-300">+ Crear presupuesto</button>
+              <p className="text-xs text-gray-500 mb-2">Agrega lo que pagas cada mes (arriendo, servicios, Netflix…) con su fecha de pago.</p>
+              <button onClick={() => setModal({ kind: 'recurring', recurringKind: 'EXPENSE' })} className="text-xs text-indigo-400 hover:text-indigo-300">+ Agregar gasto mensual</button>
             </div>
           ) : (
-            <div className="space-y-3 max-h-[230px] overflow-y-auto pr-1">
-              {budgetRows.map((b) => {
-                const pct = Math.round((b.spent / b.amount) * 100)
-                return (
-                  <div key={b.id}>
-                    <div className="flex justify-between text-xs mb-1">
-                      <span className="text-gray-300">{b.category}</span>
-                      <span className={pct > 100 ? 'text-[#ff8fb1]' : pct > 80 ? 'text-[#f5c97a]' : 'text-gray-400'}>{pct}%</span>
+            <div className="space-y-3">
+              <div>
+                <div className="flex justify-between text-xs mb-1">
+                  <span className="text-gray-300">{withDue.length - pendingRows.length} de {withDue.length} pagados</span>
+                  <span className="text-gray-400">{formatCOP(paidTotal)} / {formatCOP(committed)}</span>
+                </div>
+                <ProgressBar value={committed ? Math.round((paidTotal / committed) * 100) : 0} color="#98ffe8" />
+                {pendingTotal > 0 && <p className="text-[11px] text-gray-500 mt-1">Faltan {formatCOP(pendingTotal)} por pagar</p>}
+              </div>
+              {pendingRows.length === 0 ? (
+                <p className="text-xs text-[#98ffe8] inline-flex items-center gap-1"><Check size={13} /> Todo pagado este mes</p>
+              ) : (
+                <div className="space-y-2 max-h-[150px] overflow-y-auto pr-1">
+                  <p className="label-caps !text-[10px] text-gray-500 inline-flex items-center gap-1"><CalendarClock size={11} /> Próximos pagos</p>
+                  {pendingRows.slice(0, 5).map(({ r, info }) => (
+                    <div key={r.id} className="flex items-center gap-2.5">
+                      <AppIcon domain={r.domain} name={r.name} size={24} />
+                      <div className="min-w-0 flex-1">
+                        <p className="text-xs text-gray-200 truncate">{r.name}</p>
+                        <p className="text-[11px] text-gray-500">
+                          {info.dueKey ? formatDate(info.dueKey, { day: 'numeric', month: 'short' }) : 'Sin fecha'} · {formatCOP(r.amount)}
+                        </p>
+                      </div>
+                      <DueBadge info={info} pastMonth={pastMonth} />
                     </div>
-                    <ProgressBar value={pct} color={pct > 80 ? '#f5c97a' : '#98ffe8'} over={pct > 100} />
-                    <p className="text-[11px] text-gray-500 mt-0.5">
-                      {formatCOP(b.spent)} de {formatCOP(b.amount)}
-                      {b.spent <= b.amount && ` · quedan ${formatCOP(b.amount - b.spent)}`}
-                    </p>
-                  </div>
-                )
-              })}
+                  ))}
+                </div>
+              )}
             </div>
           )}
         </Card>
       </div>
+
+      {/* Gastos mensuales y suscripciones */}
+      {!recurringError && (
+        <div className="grid grid-cols-[minmax(0,1fr)] lg:grid-cols-2 gap-4 stagger">
+          <Card
+            title={`Gastos mensuales${monthlyExpenses.length ? ` (${monthlyExpenses.length})` : ''}`}
+            action={<button onClick={() => setModal({ kind: 'recurring', recurringKind: 'EXPENSE' })} className="text-xs text-indigo-400 hover:text-indigo-300">+ Agregar</button>}
+          >
+            {monthlyExpenses.length === 0 ? (
+              <p className="text-gray-500 text-sm text-center py-6">Arriendo, servicios, internet, administración…</p>
+            ) : (
+              <>
+                <div className="divide-y divide-gray-800">{monthlyExpenses.map(recurringRow)}</div>
+                <p className="text-[11px] text-gray-500 mt-2">
+                  Total al mes: <span className="text-gray-300">{formatCOP(monthlyExpenses.reduce((s, x) => s + Number(x.r.amount || 0), 0))}</span>
+                </p>
+              </>
+            )}
+          </Card>
+
+          <Card
+            title={`Suscripciones activas${subscriptions.length ? ` (${subscriptions.length})` : ''}`}
+            action={<button onClick={() => setModal({ kind: 'recurring', recurringKind: 'SUBSCRIPTION' })} className="text-xs text-indigo-400 hover:text-indigo-300">+ Agregar</button>}
+          >
+            {subscriptions.length === 0 ? (
+              <p className="text-gray-500 text-sm text-center py-6">Netflix, Spotify, iCloud, Claude… agrégalas para no perderles la pista.</p>
+            ) : (
+              <>
+                <div className="divide-y divide-gray-800">{subscriptions.map(recurringRow)}</div>
+                <p className="text-[11px] text-gray-500 mt-2">
+                  Total: <span className="text-gray-300">{formatCOP(subsMonthly)}</span> al mes · {formatCOP(subsMonthly * 12)} al año
+                </p>
+              </>
+            )}
+            {inactiveSubs.length > 0 && (
+              <div className="mt-3 border-t border-gray-800 pt-2">
+                <button onClick={() => setShowInactive((v) => !v)} className="text-xs text-gray-400 hover:text-gray-200">
+                  {showInactive ? 'Ocultar' : 'Ver'} {inactiveSubs.length} cancelada{inactiveSubs.length > 1 ? 's' : ''}
+                </button>
+                {showInactive && (
+                  <div className="mt-2 space-y-1.5">
+                    {inactiveSubs.map((r) => (
+                      <button key={r.id} onClick={() => setModal({ kind: 'recurring', item: r })} className="flex items-center gap-2.5 w-full text-left opacity-60 hover:opacity-100">
+                        <AppIcon domain={r.domain} name={r.name} size={24} />
+                        <span className="text-xs text-gray-300 flex-1 truncate">{r.name}</span>
+                        <span className="text-[11px] text-gray-500">{formatCOP(r.amount)}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </Card>
+        </div>
+      )}
 
       {/* Tendencia */}
       <Card title="Últimos 6 meses">
@@ -460,7 +612,15 @@ export default function FinancePage() {
 
       {/* Modales */}
       {modal?.kind === 'tx' && (
-        <TransactionModal tx={modal.tx} cards={cards} defaultDate={defaultTxDate} onClose={() => setModal(null)} onSaved={refresh} />
+        <TransactionModal
+          tx={modal.tx}
+          preset={modal.preset}
+          cards={cards}
+          recurring={recurring}
+          defaultDate={modal.date || defaultTxDate}
+          onClose={() => setModal(null)}
+          onSaved={refresh}
+        />
       )}
       {modal?.kind === 'card' && <CardModal card={modal.card} onClose={() => setModal(null)} onSaved={refresh} />}
       {modal?.kind === 'pay' && <PayCardModal card={modal.card} cards={cards} onClose={() => setModal(null)} onSaved={refresh} />}
@@ -468,8 +628,8 @@ export default function FinancePage() {
         <GoalModal goal={modal.goal} suggestedEmergency={avgExpenses * 6 || undefined} onClose={() => setModal(null)} onSaved={refresh} />
       )}
       {modal?.kind === 'contribute' && <ContributeModal goal={modal.goal} cards={cards} onClose={() => setModal(null)} onSaved={refresh} />}
-      {modal?.kind === 'budgets' && (
-        <BudgetsModal budgets={budgets} spentByCategory={byCategory} onClose={() => setModal(null)} onSaved={refresh} />
+      {modal?.kind === 'recurring' && (
+        <RecurringModal item={modal.item} kind={modal.recurringKind} cards={cards} onClose={() => setModal(null)} onSaved={refresh} />
       )}
     </div>
   )

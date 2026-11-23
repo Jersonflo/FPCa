@@ -1,40 +1,54 @@
 import { useState } from 'react'
-import { Trash2 } from 'lucide-react'
+import { Check, Trash2 } from 'lucide-react'
 import { api, toDateKey, formatCOP } from '../lib/api'
 import {
   CATEGORY_SUGGESTIONS, TX_TYPES, monthsUntil,
-  type Budget, type FinanceCard, type Goal, type Transaction, type TxType,
+  type FinanceCard, type Goal, type Recurring, type Transaction, type TxType,
 } from '../lib/finance'
 import { Modal, Field, Input, Select, Button, MoneyInput } from './ui'
-
-function useSaver(onDone: () => void) {
-  const [saving, setSaving] = useState(false)
-  const run = async (fn: () => Promise<unknown>) => {
-    setSaving(true)
-    try {
-      await fn()
-      onDone()
-    } catch (err) {
-      alert(`Error: ${(err as Error).message}`)
-    } finally {
-      setSaving(false)
-    }
-  }
-  return { saving, run }
-}
+import AppIcon from './AppIcon'
+import { useSaver } from '../lib/useSaver'
 
 // ─── Transacción ─────────────────────────────────────────────────
 export function TransactionModal({
-  tx, cards, defaultDate, onClose, onSaved,
-}: { tx?: Transaction | null; cards: FinanceCard[]; defaultDate?: string; onClose: () => void; onSaved: () => void }) {
-  const [type, setType] = useState<TxType>(tx?.type || 'VARIABLE')
-  const [amount, setAmount] = useState(tx ? String(Math.round(tx.amount)) : '')
-  const [description, setDescription] = useState(tx?.description || '')
-  const [category, setCategory] = useState(tx?.category || '')
+  tx, cards, recurring = [], preset, defaultDate, onClose, onSaved,
+}: {
+  tx?: Transaction | null
+  cards: FinanceCard[]
+  /** Gastos mensuales y suscripciones para escoger al registrar un gasto fijo */
+  recurring?: Recurring[]
+  /** Abre el formulario ya lleno para pagar este gasto mensual / suscripción */
+  preset?: Recurring | null
+  defaultDate?: string
+  onClose: () => void
+  onSaved: () => void
+}) {
+  const [type, setType] = useState<TxType>(tx?.type || (preset ? 'FIXED' : 'VARIABLE'))
+  const [amount, setAmount] = useState(tx ? String(Math.round(tx.amount)) : preset?.amount ? String(Math.round(preset.amount)) : '')
+  const [description, setDescription] = useState(tx?.description || preset?.name || '')
+  const [category, setCategory] = useState(tx?.category || preset?.category || '')
   const [date, setDate] = useState(tx?.date?.slice(0, 10) || defaultDate || toDateKey(new Date()))
-  const [cardId, setCardId] = useState(tx?.card_id || '')
+  const [cardId, setCardId] = useState(tx?.card_id || preset?.card_id || '')
   const [toCardId, setToCardId] = useState(tx?.to_card_id || '')
+  const [recurringId, setRecurringId] = useState(tx?.recurring_id || preset?.id || '')
   const { saving, run } = useSaver(() => { onSaved(); onClose() })
+
+  const activeRecurring = recurring.filter((r) => r.active || r.id === recurringId)
+  const pickRecurring = (r: Recurring) => {
+    if (recurringId === r.id) {
+      setRecurringId('')
+      return
+    }
+    setRecurringId(r.id)
+    setDescription(r.name)
+    setCategory(r.category)
+    if (r.amount) setAmount(String(Math.round(r.amount)))
+    if (r.card_id) setCardId(r.card_id)
+  }
+  const changeType = (t: TxType) => {
+    setType(t)
+    if (t !== 'FIXED') setRecurringId('')
+  }
 
   const isTransfer = type === 'TRANSFER'
   const fromCard = cards.find((c) => c.id === cardId)
@@ -52,6 +66,8 @@ export function TransactionModal({
       }
       // to_card_id solo se envía cuando aplica (transferencia, o una que deja de serlo)
       if (isTransfer || tx?.type === 'TRANSFER') body.to_card_id = isTransfer ? toCardId : null
+      // Igual con el gasto mensual enlazado
+      if (recurringId || tx?.recurring_id) body.recurring_id = type === 'FIXED' ? recurringId || null : null
       return tx ? api.put(`/api/finance/transactions/${tx.id}`, body) : api.post('/api/finance/transactions', body)
     })
   const remove = () => {
@@ -75,7 +91,7 @@ export function TransactionModal({
           <button
             key={t}
             type="button"
-            onClick={() => setType(t)}
+            onClick={() => changeType(t)}
             className={`text-xs py-2 px-2 rounded-lg border transition-colors ${t === 'TRANSFER' ? 'col-span-2' : ''} ${
               type === t ? 'text-white' : 'border-gray-700 text-gray-400 hover:text-white'
             }`}
@@ -85,6 +101,45 @@ export function TransactionModal({
           </button>
         ))}
       </div>
+      {type === 'FIXED' && activeRecurring.length > 0 && (
+        <Field label="¿Cuál pagaste? (opcional)">
+          <div className="max-h-44 overflow-y-auto space-y-2 pr-1">
+            {(['EXPENSE', 'SUBSCRIPTION'] as const).map((kind) => {
+              const items = activeRecurring.filter((r) => r.kind === kind)
+              if (!items.length) return null
+              return (
+                <div key={kind}>
+                  <p className="text-[10px] uppercase tracking-wider text-gray-500 mb-1">{kind === 'EXPENSE' ? 'Gastos mensuales' : 'Suscripciones'}</p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {items.map((r) => {
+                      const selected = recurringId === r.id
+                      const paid = (r.payments?.length || 0) > 0 && r.id !== tx?.recurring_id
+                      return (
+                        <button
+                          key={r.id}
+                          type="button"
+                          onClick={() => pickRecurring(r)}
+                          className={`flex items-center gap-1.5 text-xs pl-1 pr-2.5 py-1 rounded-full border transition-colors ${
+                            selected ? 'border-[#7fb2ff] bg-[#7fb2ff]/15 text-white' : 'border-gray-700 text-gray-300 hover:text-white hover:border-gray-600'
+                          }`}
+                        >
+                          <AppIcon domain={r.domain} name={r.name} size={20} />
+                          <span>{r.name}</span>
+                          {r.amount > 0 && <span className="text-gray-500">{formatCOP(r.amount)}</span>}
+                          {paid && <Check size={12} className="text-[#98ffe8]" aria-label="Ya pagado este mes" />}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+          {recurringId && (
+            <p className="text-[11px] text-gray-500 mt-1.5">Queda marcado como pagado en el mes de la fecha que elijas.</p>
+          )}
+        </Field>
+      )}
       <Field label="Monto (COP)"><MoneyInput autoFocus value={amount} onChange={setAmount} /></Field>
       <Field label="Descripción">
         <Input
@@ -352,66 +407,6 @@ export function ContributeModal({ goal, cards, onClose, onSaved }: { goal: Goal;
           )}
         </>
       )}
-    </Modal>
-  )
-}
-
-// ─── Presupuestos ────────────────────────────────────────────────
-export function BudgetsModal({
-  budgets, spentByCategory, onClose, onSaved,
-}: { budgets: Budget[]; spentByCategory: Record<string, number>; onClose: () => void; onSaved: () => void }) {
-  const [category, setCategory] = useState('')
-  const [amount, setAmount] = useState('')
-  const [busy, setBusy] = useState(false)
-
-  const usedCategories = Object.keys(spentByCategory).filter((c) => !budgets.some((b) => b.category === c))
-  const suggestions = [...new Set([...usedCategories, ...CATEGORY_SUGGESTIONS.FIXED, ...CATEGORY_SUGGESTIONS.VARIABLE])]
-
-  const add = async () => {
-    if (!category.trim() || !(Number(amount) > 0)) return
-    setBusy(true)
-    try {
-      await api.put('/api/finance/budgets', { category: category.trim(), amount: Number(amount) })
-      setCategory('')
-      setAmount('')
-      onSaved()
-    } catch (err) {
-      alert((err as Error).message)
-    } finally {
-      setBusy(false)
-    }
-  }
-  const remove = async (b: Budget) => {
-    await api.del(`/api/finance/budgets/${b.id}`)
-    onSaved()
-  }
-
-  return (
-    <Modal title="Presupuesto mensual por categoría" onClose={onClose} footer={<Button onClick={onClose}>Listo</Button>}>
-      <p className="text-xs text-gray-400">
-        Define cuánto quieres gastar como máximo cada mes por categoría. El tablero te avisa cuando te acercas al límite.
-      </p>
-      <div className="space-y-1.5">
-        {budgets.map((b) => (
-          <div key={b.id} className="flex items-center justify-between bg-gray-800 rounded-lg px-3 py-2 text-sm">
-            <span className="text-white">{b.category}</span>
-            <span className="flex items-center gap-3">
-              <span className="text-gray-300">{formatCOP(b.amount)}</span>
-              <button onClick={() => remove(b)} className="text-gray-500 hover:text-red-400"><Trash2 size={14} /></button>
-            </span>
-          </div>
-        ))}
-        {budgets.length === 0 && <p className="text-xs text-gray-500">Aún no tienes presupuestos.</p>}
-      </div>
-      <div className="grid grid-cols-[1fr_1fr_auto] gap-2 items-end">
-        <Field label="Categoría">
-          <Input list="budget-cats" value={category} onChange={(e) => setCategory(e.target.value)} placeholder="Restaurantes" />
-          <datalist id="budget-cats">{suggestions.map((c) => <option key={c} value={c} />)}</datalist>
-        </Field>
-        <Field label="Máximo al mes"><MoneyInput value={amount} onChange={setAmount} /></Field>
-        <Button onClick={add} disabled={busy}>Agregar</Button>
-      </div>
-      <p className="text-[11px] text-gray-500">Si la categoría ya existe, se actualiza el monto.</p>
     </Modal>
   )
 }

@@ -11,8 +11,30 @@ export type Transaction = {
   card_id?: string | null
   /** Solo en transferencias: cuenta de destino */
   to_card_id?: string | null
+  /** Gasto mensual o suscripción que se está pagando con este movimiento */
+  recurring_id?: string | null
   cards?: { name: string; bank: string; last_four: string } | null
   to_card?: { name: string; bank: string; last_four: string } | null
+}
+
+export type RecurringKind = 'EXPENSE' | 'SUBSCRIPTION'
+
+/** Gasto mensual (arriendo, servicios…) o suscripción (Netflix, iCloud…) */
+export type Recurring = {
+  id: string
+  name: string
+  kind: RecurringKind
+  amount: number
+  category: string
+  /** Día del mes en que se paga (1–31) */
+  pay_day: number | null
+  /** Cuenta con la que se paga normalmente */
+  card_id: string | null
+  /** Sitio de la app, para su icono */
+  domain: string | null
+  active: boolean
+  /** Pagos registrados en el mes consultado */
+  payments?: { id: string; amount: number; date: string; card_id: string | null }[]
 }
 
 export type FinanceCard = {
