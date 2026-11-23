@@ -130,6 +130,12 @@ export default function FinancePage() {
   const totalCash = cards.filter((c) => c.type === 'DEBIT').reduce((s, c) => s + Number(c.balance || 0), 0)
   const hasDebitAccounts = cards.some((c) => c.type === 'DEBIT')
   const hasCash = cards.some(isCash)
+  // Cupo disponible en tarjetas de crédito = cupo total − deuda (solo las que tienen cupo registrado)
+  const creditWithLimit = cards.filter((c) => c.type === 'CREDIT' && Number(c.credit_limit) > 0)
+  const hasCreditLimits = creditWithLimit.length > 0
+  const cardAvailable = (c: FinanceCard) => Math.max(0, Number(c.credit_limit || 0) - Number(c.balance || 0))
+  const creditAvailable = creditWithLimit.reduce((s, c) => s + cardAvailable(c), 0)
+  const totalLimit = creditWithLimit.reduce((s, c) => s + Number(c.credit_limit || 0), 0)
   /** Lo que queda del mes visto: ingresos − gastos − ahorro (sin contar compras a crédito) */
   const monthFlow = stats?.net_balance || 0
   // ─── Gastos mensuales y suscripciones del mes visto ───
@@ -247,6 +253,7 @@ export default function FinancePage() {
                 note: [
                   hasCash ? 'En cuentas y efectivo hoy' : 'En tus cuentas hoy',
                   totalDebt > 0 ? `debes ${formatCOP(totalDebt)} en tarjetas` : '',
+                  hasCreditLimits ? `${formatCOP(creditAvailable)} de cupo en tarjetas` : '',
                   stats ? `este mes ${monthFlow >= 0 ? '+' : '−'}${formatCOP(Math.abs(monthFlow))}` : '',
                 ].filter(Boolean).join(' · '),
               }
@@ -537,6 +544,15 @@ export default function FinancePage() {
                 <span className="text-gray-400">Deuda en tarjetas</span>
                 <p className={`font-medium ${totalDebt > 0 ? 'text-[#ff8fb1]' : 'text-white'}`}>{formatCOP(totalDebt)}</p>
               </div>
+              {hasCreditLimits && (
+                <div className="bg-gray-800/60 rounded-lg p-2 col-span-2">
+                  <span className="text-gray-400">Disponible en tarjetas de crédito</span>
+                  <p className="text-[#c3caf8] font-medium">
+                    {formatCOP(creditAvailable)}
+                    <span className="text-gray-500 font-normal"> de {formatCOP(totalLimit)} de cupo</span>
+                  </p>
+                </div>
+              )}
             </div>
           )}
           <div className="space-y-2">
@@ -569,6 +585,15 @@ export default function FinancePage() {
                       <p className="text-xs text-gray-500">{card.type === 'CREDIT' ? 'Deuda' : 'Saldo'}</p>
                     </div>
                   </div>
+                  {card.type === 'CREDIT' && Number(card.credit_limit) > 0 && (
+                    <div className="mt-2 flex justify-between items-baseline text-xs">
+                      <span className="text-gray-400">Disponible</span>
+                      <span className="text-[#c3caf8] font-medium">
+                        {formatCOP(cardAvailable(card))}
+                        <span className="text-gray-500 font-normal"> de {formatCOP(Number(card.credit_limit))}</span>
+                      </span>
+                    </div>
+                  )}
                   {card.type === 'CREDIT' && Number(card.balance) > 0 && (
                     <button
                       onClick={(e) => {
