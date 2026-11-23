@@ -6,12 +6,12 @@ import {
 } from 'recharts'
 import {
   CreditCard, TrendingUp, TrendingDown, Target, Plus, ChevronLeft, ChevronRight,
-  PiggyBank, Wallet, AlertTriangle, Check, CalendarClock,
+  PiggyBank, Wallet, AlertTriangle, Check, CalendarClock, Banknote,
 } from 'lucide-react'
 import { api, formatCOP, formatDate, parseDateKey, toDateKey } from '../lib/api'
 import {
-  CHART_COLORS, MONTHS_SHORT, TX_TYPES, monthsUntil,
-  type FinanceCard, type Goal, type Recurring, type RecurringKind, type Stats, type Transaction, type TrendPoint, type TxType,
+  CHART_COLORS, MONTHS_SHORT, TX_TYPES, isCash, monthsUntil,
+  type AccountKind, type FinanceCard, type Goal, type Recurring, type RecurringKind, type Stats, type Transaction, type TrendPoint, type TxType,
 } from '../lib/finance'
 import { dueDateKey } from '../lib/subscriptions'
 import { Card, ProgressBar } from '../components/ui'
@@ -30,7 +30,7 @@ const tooltipStyle = {
 
 type ModalState =
   | { kind: 'tx'; tx?: Transaction; preset?: Recurring; date?: string }
-  | { kind: 'card'; card?: FinanceCard }
+  | { kind: 'card'; card?: FinanceCard; cardKind?: AccountKind }
   | { kind: 'pay'; card: FinanceCard }
   | { kind: 'goal'; goal?: Goal }
   | { kind: 'contribute'; goal: Goal }
@@ -128,6 +128,10 @@ export default function FinancePage() {
   const visibleTx = typeFilter ? transactions.filter((t) => t.type === typeFilter) : transactions
   const totalDebt = cards.filter((c) => c.type === 'CREDIT').reduce((s, c) => s + Number(c.balance || 0), 0)
   const totalCash = cards.filter((c) => c.type === 'DEBIT').reduce((s, c) => s + Number(c.balance || 0), 0)
+  const hasDebitAccounts = cards.some((c) => c.type === 'DEBIT')
+  const hasCash = cards.some(isCash)
+  /** Lo que queda del mes visto: ingresos − gastos − ahorro (sin contar compras a crédito) */
+  const monthFlow = stats?.net_balance || 0
   // ─── Gastos mensuales y suscripciones del mes visto ───
   const todayKey = toDateKey(now)
   const viewedKey = `${year}-${String(month).padStart(2, '0')}`
@@ -234,13 +238,23 @@ export default function FinancePage() {
             note: stats?.credit_spent ? `${formatCOP(stats.credit_spent)} con tarjeta de crédito` : undefined,
           },
           { label: 'Ahorrado', value: stats?.savings || 0, icon: PiggyBank, color: 'text-[#9aa5f0]' },
-          {
-            label: 'Disponible', value: stats?.net_balance || 0, icon: Wallet,
-            color: (stats?.net_balance || 0) < 0 ? 'text-[#ff8fb1]' : 'text-[#bad7f5]',
-            note: stats?.credit_spent || stats?.card_payments
-              ? `Sin compras a crédito${stats?.card_payments ? ` · ${formatCOP(stats.card_payments)} pagados a tarjetas` : ''}`
-              : undefined,
-          },
+          // Disponible = la plata que tienes hoy en tus cuentas de débito/ahorros.
+          // Sin cuentas registradas, se usa lo que queda del mes (ingresos − gastos − ahorro).
+          hasDebitAccounts
+            ? {
+                label: 'Disponible', value: totalCash, icon: Wallet,
+                color: totalCash < 0 ? 'text-[#ff8fb1]' : 'text-[#bad7f5]',
+                note: [
+                  hasCash ? 'En cuentas y efectivo hoy' : 'En tus cuentas hoy',
+                  totalDebt > 0 ? `debes ${formatCOP(totalDebt)} en tarjetas` : '',
+                  stats ? `este mes ${monthFlow >= 0 ? '+' : '−'}${formatCOP(Math.abs(monthFlow))}` : '',
+                ].filter(Boolean).join(' · '),
+              }
+            : {
+                label: 'Disponible', value: monthFlow, icon: Wallet,
+                color: monthFlow < 0 ? 'text-[#ff8fb1]' : 'text-[#bad7f5]',
+                note: 'Lo que te queda este mes. Agrega tus cuentas para ver tu plata real.',
+              },
         ].map(({ label, value, icon: Icon, color, note }) => (
           <div key={label} className="bg-gray-900 border border-gray-800 rounded-2xl p-4 glow-hover">
             <div className={`flex items-center gap-2 mb-1 ${color}`}>
@@ -502,11 +516,21 @@ export default function FinancePage() {
         </Card>
 
         {/* Cuentas */}
-        <Card title="Cuentas y tarjetas" action={<button onClick={() => setModal({ kind: 'card' })} className="text-xs text-indigo-400 hover:text-indigo-300">+ Agregar</button>}>
+        <Card
+          title="Cuentas y tarjetas"
+          action={
+            <span className="flex items-center gap-3">
+              {!hasCash && (
+                <button onClick={() => setModal({ kind: 'card', cardKind: 'CASH' })} className="text-xs text-indigo-400 hover:text-indigo-300">+ Efectivo</button>
+              )}
+              <button onClick={() => setModal({ kind: 'card' })} className="text-xs text-indigo-400 hover:text-indigo-300">+ Agregar</button>
+            </span>
+          }
+        >
           {cards.length > 0 && (
             <div className="grid grid-cols-2 gap-2 mb-3 text-xs">
               <div className="bg-gray-800/60 rounded-lg p-2">
-                <span className="text-gray-400">En cuentas</span>
+                <span className="text-gray-400">{hasCash ? 'En cuentas y efectivo' : 'En cuentas'}</span>
                 <p className="text-white font-medium">{formatCOP(totalCash)}</p>
               </div>
               <div className="bg-gray-800/60 rounded-lg p-2">
@@ -530,11 +554,13 @@ export default function FinancePage() {
                 >
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-3">
-                      <CreditCard size={18} style={{ color: card.color || '#6366f1' }} />
+                      {isCash(card)
+                        ? <Banknote size={18} style={{ color: card.color || '#98ffe8' }} />
+                        : <CreditCard size={18} style={{ color: card.color || '#6366f1' }} />}
                       <div>
                         <p className="text-sm text-white">{card.name}</p>
                         <p className="text-xs text-gray-400">
-                          {card.bank}{card.last_four && ` •••• ${card.last_four}`}
+                          {isCash(card) ? 'Efectivo' : <>{card.bank}{card.last_four && ` •••• ${card.last_four}`}</>}
                         </p>
                       </div>
                     </div>
@@ -622,7 +648,9 @@ export default function FinancePage() {
           onSaved={refresh}
         />
       )}
-      {modal?.kind === 'card' && <CardModal card={modal.card} onClose={() => setModal(null)} onSaved={refresh} />}
+      {modal?.kind === 'card' && (
+        <CardModal card={modal.card} initialKind={modal.cardKind} onClose={() => setModal(null)} onSaved={refresh} />
+      )}
       {modal?.kind === 'pay' && <PayCardModal card={modal.card} cards={cards} onClose={() => setModal(null)} onSaved={refresh} />}
       {modal?.kind === 'goal' && (
         <GoalModal goal={modal.goal} suggestedEmergency={avgExpenses * 6 || undefined} onClose={() => setModal(null)} onSaved={refresh} />

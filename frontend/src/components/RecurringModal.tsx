@@ -129,7 +129,7 @@ export function RecurringModal({
         </Field>
         <Field label="Se paga con">
           <Select value={cardId} onChange={(e) => setCardId(e.target.value)}>
-            <option value="">— Efectivo / otra —</option>
+            <option value="">— Sin cuenta —</option>
             {cards.map((c) => (
               <option key={c.id} value={c.id}>{c.name}{c.type === 'CREDIT' ? ' (crédito)' : ''}</option>
             ))}

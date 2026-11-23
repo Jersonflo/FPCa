@@ -48,6 +48,12 @@ export type FinanceCard = {
   color: string
 }
 
+/** El efectivo se guarda como cuenta de débito con este "banco" */
+export const CASH_BANK = 'Efectivo'
+export const isCash = (c: Pick<FinanceCard, 'type' | 'bank'>) => c.type === 'DEBIT' && c.bank === CASH_BANK
+export type AccountKind = 'DEBIT' | 'CREDIT' | 'CASH'
+export const accountKind = (c: Pick<FinanceCard, 'type' | 'bank'>): AccountKind => (isCash(c) ? 'CASH' : c.type)
+
 export type Goal = { id: string; name: string; target: number; current: number; deadline?: string | null; color: string }
 export type Budget = { id: string; category: string; amount: number }
 

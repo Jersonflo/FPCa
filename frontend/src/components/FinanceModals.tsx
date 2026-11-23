@@ -2,8 +2,8 @@ import { useState } from 'react'
 import { Check, Trash2 } from 'lucide-react'
 import { api, toDateKey, formatCOP } from '../lib/api'
 import {
-  CATEGORY_SUGGESTIONS, TX_TYPES, monthsUntil,
-  type FinanceCard, type Goal, type Recurring, type Transaction, type TxType,
+  CASH_BANK, CATEGORY_SUGGESTIONS, TX_TYPES, accountKind, isCash, monthsUntil,
+  type AccountKind, type FinanceCard, type Goal, type Recurring, type Transaction, type TxType,
 } from '../lib/finance'
 import { Modal, Field, Input, Select, Button, MoneyInput } from './ui'
 import AppIcon from './AppIcon'
@@ -210,7 +210,7 @@ export function TransactionModal({
           <Field label="Fecha"><Input type="date" value={date} onChange={(e) => setDate(e.target.value)} /></Field>
           <Field label="Cuenta / tarjeta">
             <Select value={cardId} onChange={(e) => setCardId(e.target.value)}>
-              <option value="">— Efectivo / otra —</option>
+              <option value="">— Sin cuenta —</option>
               {cards.map((c) => (
                 <option key={c.id} value={c.id}>{c.name}{c.type === 'CREDIT' ? ' (crédito)' : ''}</option>
               ))}
@@ -240,20 +240,30 @@ export function TransactionModal({
 }
 
 // ─── Tarjeta / cuenta ────────────────────────────────────────────
-export function CardModal({ card, onClose, onSaved }: { card?: FinanceCard | null; onClose: () => void; onSaved: () => void }) {
-  const [name, setName] = useState(card?.name || '')
-  const [bank, setBank] = useState(card?.bank || '')
+export function CardModal({
+  card, initialKind = 'DEBIT', onClose, onSaved,
+}: { card?: FinanceCard | null; initialKind?: AccountKind; onClose: () => void; onSaved: () => void }) {
+  const cash = initialKind === 'CASH' && !card
+  const [name, setName] = useState(card?.name || (cash ? 'Efectivo' : ''))
+  const [bank, setBank] = useState(card && !isCash(card) ? card.bank : '')
   const [lastFour, setLastFour] = useState(card?.last_four || '')
-  const [type, setType] = useState<FinanceCard['type']>(card?.type || 'DEBIT')
+  const [type, setType] = useState<AccountKind>(card ? accountKind(card) : initialKind)
   const [balance, setBalance] = useState(card ? String(Math.round(card.balance || 0)) : '')
   const [limit, setLimit] = useState(card?.credit_limit ? String(Math.round(card.credit_limit)) : '')
-  const [color, setColor] = useState(card?.color || '#6366f1')
+  const [color, setColor] = useState(card?.color || (cash ? '#98ffe8' : '#6366f1'))
   const { saving, run } = useSaver(() => { onSaved(); onClose() })
 
+  const isCashKind = type === 'CASH'
   const save = () =>
     run(() => {
+      // El efectivo se guarda como una cuenta de débito con banco "Efectivo":
+      // así suma al Disponible y funciona en pagos y transferencias igual que una cuenta.
       const body = {
-        name, bank, last_four: lastFour, type, color,
+        name,
+        bank: isCashKind ? CASH_BANK : bank,
+        last_four: isCashKind ? '' : lastFour,
+        type: type === 'CREDIT' ? 'CREDIT' : 'DEBIT',
+        color,
         balance: Number(balance) || 0,
         credit_limit: type === 'CREDIT' ? Number(limit) || null : null,
       }
@@ -271,23 +281,39 @@ export function CardModal({ card, onClose, onSaved }: { card?: FinanceCard | nul
         <>
           {card && <Button variant="danger" onClick={remove} className="mr-auto"><Trash2 size={15} /></Button>}
           <Button variant="ghost" onClick={onClose}>Cancelar</Button>
-          <Button onClick={save} disabled={!name.trim() || !bank.trim() || saving}>Guardar</Button>
+          <Button onClick={save} disabled={!name.trim() || (!isCashKind && !bank.trim()) || saving}>Guardar</Button>
         </>
       }
     >
       <div className="grid grid-cols-2 gap-3">
-        <Field label="Nombre"><Input autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder="Nómina, Nu…" /></Field>
-        <Field label="Banco"><Input value={bank} onChange={(e) => setBank(e.target.value)} placeholder="Bancolombia" /></Field>
         <Field label="Tipo">
-          <Select value={type} onChange={(e) => setType(e.target.value as FinanceCard['type'])}>
+          <Select
+            value={type}
+            onChange={(e) => {
+              const k = e.target.value as AccountKind
+              setType(k)
+              if (k === 'CASH' && !name.trim()) setName('Efectivo')
+            }}
+          >
             <option value="DEBIT">Débito / ahorros</option>
             <option value="CREDIT">Crédito</option>
+            <option value="CASH">Efectivo</option>
           </Select>
         </Field>
-        <Field label="Últimos 4 (opcional)">
-          <Input maxLength={4} inputMode="numeric" value={lastFour} onChange={(e) => setLastFour(e.target.value.replace(/\D/g, ''))} />
+        <Field label="Nombre">
+          <Input autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder={isCashKind ? 'Efectivo, billetera…' : 'Nómina, Nu…'} />
         </Field>
-        <Field label={type === 'CREDIT' ? 'Deuda actual' : 'Saldo actual'}><MoneyInput value={balance} onChange={setBalance} /></Field>
+        {!isCashKind && (
+          <>
+            <Field label="Banco"><Input value={bank} onChange={(e) => setBank(e.target.value)} placeholder="Bancolombia" /></Field>
+            <Field label="Últimos 4 (opcional)">
+              <Input maxLength={4} inputMode="numeric" value={lastFour} onChange={(e) => setLastFour(e.target.value.replace(/\D/g, ''))} />
+            </Field>
+          </>
+        )}
+        <Field label={type === 'CREDIT' ? 'Deuda actual' : isCashKind ? 'Efectivo que tienes' : 'Saldo actual'}>
+          <MoneyInput value={balance} onChange={setBalance} />
+        </Field>
         {type === 'CREDIT' && <Field label="Cupo total"><MoneyInput value={limit} onChange={setLimit} /></Field>}
       </div>
       <Field label="Color">
@@ -449,7 +475,7 @@ export function PayCardModal({ card, cards, onClose, onSaved }: { card: FinanceC
         <Field label="Pagar desde">
           <Select value={fromId} onChange={(e) => setFromId(e.target.value)}>
             {debitCards.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
-            <option value="">— Efectivo / otra —</option>
+            <option value="">— Sin cuenta —</option>
           </Select>
         </Field>
         <Field label="Fecha"><Input type="date" value={date} onChange={(e) => setDate(e.target.value)} /></Field>
