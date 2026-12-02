@@ -2,12 +2,19 @@ import { FastifyInstance } from 'fastify'
 import { supabase } from '../lib/supabase'
 import { pick } from '../lib/config'
 
-const CARD_FIELDS = ['name', 'bank', 'last_four', 'type', 'credit_limit', 'balance', 'color'] as const
-const TX_FIELDS = ['amount', 'description', 'date', 'type', 'category', 'card_id', 'to_card_id', 'recurring_id'] as const
+const CARD_FIELDS = ['name', 'bank', 'last_four', 'type', 'credit_limit', 'balance', 'color', 'min_payment', 'payment_day'] as const
+const TX_FIELDS = ['amount', 'description', 'date', 'type', 'category', 'card_id', 'to_card_id', 'recurring_id', 'debt_id'] as const
 const RECURRING_FIELDS = ['name', 'kind', 'amount', 'category', 'pay_day', 'card_id', 'domain', 'active'] as const
 const RECURRING_KINDS = ['EXPENSE', 'SUBSCRIPTION']
+const DEBT_FIELDS = [
+  'name', 'counterparty', 'direction', 'principal', 'total_amount', 'installments',
+  'installment_amount', 'pay_day', 'start_date', 'card_id', 'initial_paid', 'notes',
+] as const
 const GOAL_FIELDS = ['name', 'target', 'current', 'deadline', 'color'] as const
-const TX_TYPES = ['INCOME', 'FIXED', 'VARIABLE', 'SAVINGS', 'TRANSFER']
+// LOAN_IN / LOAN_OUT: plata que entra o sale por un préstamo. Mueven saldos,
+// pero no cuentan como ingreso ni gasto.
+const TX_TYPES = ['INCOME', 'FIXED', 'VARIABLE', 'SAVINGS', 'TRANSFER', 'LOAN_IN', 'LOAN_OUT']
+const isLoanTx = (type: unknown) => type === 'LOAN_IN' || type === 'LOAN_OUT'
 
 const pad = (n: number) => String(n).padStart(2, '0')
 
@@ -25,6 +32,7 @@ function cleanTx(body: Record<string, unknown>) {
   if (body.card_id === '') body.card_id = null
   if (body.to_card_id === '') body.to_card_id = null
   if (body.recurring_id === '') body.recurring_id = null
+  if (body.debt_id === '') body.debt_id = null
   // El destino solo tiene sentido en transferencias
   if (body.type && body.type !== 'TRANSFER' && 'to_card_id' in body) body.to_card_id = null
   if (body.amount !== undefined) body.amount = Math.abs(Number(body.amount))
@@ -51,6 +59,33 @@ function cleanRecurring(body: Record<string, unknown>, partial: boolean) {
   return null
 }
 
+const toNum = (v: unknown) => (v === '' || v === null || v === undefined ? null : Number(v))
+
+/** Normaliza y valida una deuda / préstamo. Devuelve un mensaje si algo no cuadra. */
+function cleanDebt(body: Record<string, unknown>, partial: boolean) {
+  if (typeof body.name === 'string') body.name = body.name.trim()
+  if (typeof body.counterparty === 'string') body.counterparty = body.counterparty.trim() || null
+  if (body.card_id === '') body.card_id = null
+  if (body.start_date === '') body.start_date = null
+  for (const k of ['principal', 'total_amount', 'initial_paid'] as const) {
+    if (k in body) body[k] = Math.abs(toNum(body[k]) ?? 0)
+  }
+  for (const k of ['installment_amount'] as const) {
+    if (k in body) body[k] = toNum(body[k]) === null ? null : Math.abs(Number(body[k]))
+  }
+  for (const k of ['installments', 'pay_day'] as const) {
+    if (k in body) body[k] = toNum(body[k]) === null ? null : Math.round(Number(body[k]))
+  }
+  if (!partial && !body.name) return 'name es requerido'
+  if (body.name === '') return 'name no puede estar vacío'
+  if (body.direction !== undefined && !['OWE', 'OWED'].includes(body.direction as string)) return 'direction inválido'
+  const day = body.pay_day as number | null | undefined
+  if (day != null && !(Number.isInteger(day) && day >= 1 && day <= 31)) return 'pay_day debe estar entre 1 y 31'
+  const n = body.installments as number | null | undefined
+  if (n != null && !(Number.isInteger(n) && n >= 1 && n <= 600)) return 'installments debe estar entre 1 y 600'
+  return null
+}
+
 /** Una transferencia necesita origen y destino distintos */
 function transferError(body: Record<string, unknown>) {
   if (body.type !== 'TRANSFER') return null
@@ -68,7 +103,7 @@ type TxLike = { amount?: unknown; type?: unknown; card_id?: unknown; to_card_id?
  */
 function txEffect(tx: TxLike, cardType: string) {
   const amount = Math.abs(Number(tx?.amount) || 0)
-  const signed = tx?.type === 'INCOME' ? amount : -amount
+  const signed = tx?.type === 'INCOME' || tx?.type === 'LOAN_IN' ? amount : -amount
   return cardType === 'CREDIT' ? -signed : signed
 }
 
@@ -365,6 +400,105 @@ export async function financeRoutes(app: FastifyInstance) {
     return { success: true }
   })
 
+  // ─── DEUDAS Y PRÉSTAMOS ───────────────────────────────────────
+  // OWE  (yo debo):  desembolso = LOAN_IN (entra plata) · cuotas = gasto fijo "Deudas"
+  // OWED (me deben): desembolso = LOAN_OUT (sale plata) · abonos = LOAN_IN
+  // Cada ítem trae `movements`: todos los movimientos enlazados (desembolso y pagos).
+  app.get('/debts', async (_req, reply) => {
+    const { data, error } = await supabase.from('debts').select('*').order('created_at')
+    if (error) return reply.status(500).send({ error: error.message })
+    if (!data?.length) return []
+    const { data: txs, error: tErr } = await supabase
+      .from('transactions')
+      .select('id, debt_id, amount, date, type, card_id')
+      .in('debt_id', data.map((d) => d.id))
+      .order('date')
+    if (tErr) return reply.status(500).send({ error: tErr.message })
+    return data.map((d) => ({ ...d, movements: (txs || []).filter((t) => t.debt_id === d.id) }))
+  })
+
+  // Con `disburse_card_id` también registra la plata que entró (o salió) de esa cuenta
+  app.post('/debts', async (req, reply) => {
+    const body = pick(req.body, DEBT_FIELDS)
+    const err = cleanDebt(body, false)
+    if (err) return reply.status(400).send({ error: err })
+    if (!body.total_amount) body.total_amount = body.principal ?? 0
+    const { disburse_card_id } = (req.body || {}) as { disburse_card_id?: string | null }
+
+    const { data: debt, error } = await supabase.from('debts').insert(body).select().single()
+    if (error) return reply.status(500).send({ error: error.message })
+
+    const principal = Number(debt.principal) || 0
+    if (disburse_card_id && principal > 0) {
+      const owe = debt.direction === 'OWE'
+      const who = debt.counterparty || debt.name
+      const { data: tx, error: tErr } = await supabase
+        .from('transactions')
+        .insert({
+          amount: principal,
+          description: owe ? `Préstamo recibido de ${who}` : `Préstamo a ${who}`,
+          type: owe ? 'LOAN_IN' : 'LOAN_OUT',
+          category: 'Préstamos',
+          card_id: disburse_card_id,
+          debt_id: debt.id,
+          ...(debt.start_date ? { date: debt.start_date } : {}),
+        })
+        .select()
+        .single()
+      if (tErr) return reply.status(500).send({ error: tErr.message })
+      await syncCardBalances(null, tx)
+    }
+    return reply.status(201).send(debt)
+  })
+
+  app.put('/debts/:id', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const body = pick(req.body, DEBT_FIELDS)
+    const err = cleanDebt(body, true)
+    if (err) return reply.status(400).send({ error: err })
+    const { data, error } = await supabase.from('debts').update(body).eq('id', id).select().single()
+    if (error) return reply.status(500).send({ error: error.message })
+    return data
+  })
+
+  // Los movimientos ya registrados se conservan (su debt_id queda en null)
+  app.delete('/debts/:id', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const { error } = await supabase.from('debts').delete().eq('id', id)
+    if (error) return reply.status(500).send({ error: error.message })
+    return { success: true }
+  })
+
+  // Pagar una cuota (si la debo) o registrar un abono que me hicieron (si me deben)
+  app.post('/debts/:id/pay', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const { amount, card_id, date } = (req.body || {}) as { amount?: number; card_id?: string | null; date?: string }
+    const value = Math.abs(Number(amount) || 0)
+    if (!value) return reply.status(400).send({ error: 'amount es requerido' })
+
+    const { data: debt } = await supabase.from('debts').select('*').eq('id', id).maybeSingle()
+    if (!debt) return reply.status(404).send({ error: 'Deuda no encontrada' })
+    const owe = debt.direction === 'OWE'
+
+    const { data: tx, error } = await supabase
+      .from('transactions')
+      .insert({
+        amount: value,
+        description: owe ? `Cuota ${debt.name}` : `Abono de ${debt.counterparty || debt.name}`,
+        // La cuota que pagas es un gasto fijo; lo que te devuelven no es ingreso
+        type: owe ? 'FIXED' : 'LOAN_IN',
+        category: owe ? 'Deudas' : 'Préstamos',
+        card_id: card_id || null,
+        debt_id: debt.id,
+        ...(date ? { date } : {}),
+      })
+      .select()
+      .single()
+    if (error) return reply.status(500).send({ error: error.message })
+    await syncCardBalances(null, tx)
+    return reply.status(201).send(tx)
+  })
+
   // ─── PRESUPUESTOS POR CATEGORÍA ───────────────────────────────
   app.get('/budgets', async (_req, reply) => {
     const { data, error } = await supabase.from('budgets').select('*').order('category')
@@ -419,6 +553,8 @@ export async function financeRoutes(app: FastifyInstance) {
     for (const t of data || []) {
       const amount = Number(t.amount)
       const onCredit = isCredit(t.card_id)
+      // Recibir o prestar plata (y que te la devuelvan) no es ingreso ni gasto
+      if (isLoanTx(t.type)) continue
       if (t.type === 'TRANSFER') {
         // Mover plata entre cuentas propias no es ingreso ni gasto. Solo cambia el
         // disponible cuando entra a una tarjeta de crédito (pago) o sale de ella (avance).
@@ -491,7 +627,8 @@ export async function financeRoutes(app: FastifyInstance) {
       const b = byKey.get(String(t.date).slice(0, 7))
       if (!b) continue
       const amount = Number(t.amount)
-      if (t.type === 'TRANSFER') continue // mover plata entre cuentas no es ingreso ni gasto
+      // mover plata entre cuentas o por préstamos no es ingreso ni gasto
+      if (t.type === 'TRANSFER' || isLoanTx(t.type)) continue
       if (t.type === 'INCOME') b.income += amount
       else if (t.type === 'SAVINGS') b.savings += amount
       else b.expenses += amount

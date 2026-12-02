@@ -114,7 +114,27 @@ CREATE TABLE IF NOT EXISTS cards (
   credit_limit NUMERIC(14,2),
   balance      NUMERIC(14,2) DEFAULT 0,
   color        TEXT DEFAULT '#6366f1',
+  min_payment  NUMERIC(14,2),                                     -- crédito: pago mínimo del mes
+  payment_day  SMALLINT CHECK (payment_day BETWEEN 1 AND 31),     -- crédito: fecha límite de pago
   created_at   TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Deudas y préstamos: lo que debes (OWE) o lo que te deben (OWED)
+CREATE TABLE IF NOT EXISTS debts (
+  id                 UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+  name               TEXT NOT NULL,
+  counterparty       TEXT,
+  direction          TEXT NOT NULL DEFAULT 'OWE' CHECK (direction IN ('OWE', 'OWED')),
+  principal          NUMERIC(14,2) NOT NULL DEFAULT 0,
+  total_amount       NUMERIC(14,2) NOT NULL DEFAULT 0,
+  installments       SMALLINT,
+  installment_amount NUMERIC(14,2),
+  pay_day            SMALLINT CHECK (pay_day BETWEEN 1 AND 31),
+  start_date         DATE DEFAULT CURRENT_DATE,
+  card_id            UUID REFERENCES cards(id) ON DELETE SET NULL,
+  initial_paid       NUMERIC(14,2) NOT NULL DEFAULT 0,
+  notes              TEXT,
+  created_at         TIMESTAMPTZ DEFAULT NOW()
 );
 
 -- Gastos mensuales (arriendo, servicios…) y suscripciones (Netflix, iCloud…)
@@ -138,14 +158,16 @@ CREATE TABLE IF NOT EXISTS transactions (
   description TEXT NOT NULL,
   date        DATE NOT NULL DEFAULT CURRENT_DATE,
   type        TEXT NOT NULL
-              CHECK (type IN ('INCOME', 'FIXED', 'VARIABLE', 'SAVINGS', 'TRANSFER')),
+              CHECK (type IN ('INCOME', 'FIXED', 'VARIABLE', 'SAVINGS', 'TRANSFER', 'LOAN_IN', 'LOAN_OUT')),
   category    TEXT NOT NULL,
   card_id     UUID REFERENCES cards(id) ON DELETE SET NULL,     -- en TRANSFER: cuenta de origen
   to_card_id  UUID REFERENCES cards(id) ON DELETE SET NULL,     -- solo TRANSFER: cuenta de destino
   recurring_id UUID REFERENCES recurring_expenses(id) ON DELETE SET NULL, -- pago de un gasto mensual
+  debt_id     UUID REFERENCES debts(id) ON DELETE SET NULL,     -- desembolso o cuota de una deuda
   created_at  TIMESTAMPTZ DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_transactions_recurring ON transactions(recurring_id);
+CREATE INDEX IF NOT EXISTS idx_transactions_debt ON transactions(debt_id);
 
 CREATE TABLE IF NOT EXISTS savings_goals (
   id          UUID DEFAULT gen_random_uuid() PRIMARY KEY,
@@ -220,4 +242,5 @@ ALTER TABLE transactions        ENABLE ROW LEVEL SECURITY;
 ALTER TABLE savings_goals       ENABLE ROW LEVEL SECURITY;
 ALTER TABLE budgets             ENABLE ROW LEVEL SECURITY;
 ALTER TABLE recurring_expenses  ENABLE ROW LEVEL SECURITY;
+ALTER TABLE debts               ENABLE ROW LEVEL SECURITY;
 ALTER TABLE google_tokens       ENABLE ROW LEVEL SECURITY;

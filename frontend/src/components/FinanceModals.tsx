@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { Check, Trash2 } from 'lucide-react'
 import { api, toDateKey, formatCOP } from '../lib/api'
 import {
-  CASH_BANK, CATEGORY_SUGGESTIONS, TX_TYPES, accountKind, isCash, monthsUntil,
+  CASH_BANK, CATEGORY_SUGGESTIONS, TX_TYPES, accountKind, isCash, isLoanType, monthsUntil,
   type AccountKind, type FinanceCard, type Goal, type Recurring, type Transaction, type TxType,
 } from '../lib/finance'
 import { Modal, Field, Input, Select, Button, MoneyInput } from './ui'
@@ -87,7 +87,7 @@ export function TransactionModal({
       }
     >
       <div className="grid grid-cols-2 gap-2">
-        {(Object.keys(TX_TYPES) as TxType[]).map((t) => (
+        {(Object.keys(TX_TYPES) as TxType[]).filter((t) => !isLoanType(t) || t === tx?.type).map((t) => (
           <button
             key={t}
             type="button"
@@ -223,10 +223,10 @@ export function TransactionModal({
         if (!card) return null
         const credit = card.type === 'CREDIT'
         const msg = credit
-          ? type === 'INCOME'
+          ? type === 'INCOME' || type === 'LOAN_IN'
             ? 'Se registra como pago a la tarjeta: baja la deuda y sale de tu disponible.'
             : 'Usa cupo de la tarjeta: se suma a su deuda y no sale de tu disponible.'
-          : type === 'INCOME'
+          : type === 'INCOME' || type === 'LOAN_IN'
             ? 'Se suma al saldo de esta cuenta.'
             : 'Se descuenta del saldo de esta cuenta y de tu disponible.'
         return (
@@ -250,6 +250,8 @@ export function CardModal({
   const [type, setType] = useState<AccountKind>(card ? accountKind(card) : initialKind)
   const [balance, setBalance] = useState(card ? String(Math.round(card.balance || 0)) : '')
   const [limit, setLimit] = useState(card?.credit_limit ? String(Math.round(card.credit_limit)) : '')
+  const [minPayment, setMinPayment] = useState(card?.min_payment ? String(Math.round(card.min_payment)) : '')
+  const [paymentDay, setPaymentDay] = useState(card?.payment_day ? String(card.payment_day) : '')
   const [color, setColor] = useState(card?.color || (cash ? '#98ffe8' : '#6366f1'))
   const { saving, run } = useSaver(() => { onSaved(); onClose() })
 
@@ -258,7 +260,7 @@ export function CardModal({
     run(() => {
       // El efectivo se guarda como una cuenta de débito con banco "Efectivo":
       // así suma al Disponible y funciona en pagos y transferencias igual que una cuenta.
-      const body = {
+      const body: Record<string, unknown> = {
         name,
         bank: isCashKind ? CASH_BANK : bank,
         last_four: isCashKind ? '' : lastFour,
@@ -266,6 +268,12 @@ export function CardModal({
         color,
         balance: Number(balance) || 0,
         credit_limit: type === 'CREDIT' ? Number(limit) || null : null,
+      }
+      // Pago mínimo y fecha límite: solo tarjetas de crédito
+      if (type === 'CREDIT') {
+        body.min_payment = Number(minPayment) || null
+        const d = Number(paymentDay)
+        body.payment_day = Number.isInteger(d) && d >= 1 && d <= 31 ? d : null
       }
       return card ? api.put(`/api/finance/cards/${card.id}`, body) : api.post('/api/finance/cards', body)
     })
@@ -314,7 +322,17 @@ export function CardModal({
         <Field label={type === 'CREDIT' ? 'Deuda actual' : isCashKind ? 'Efectivo que tienes' : 'Saldo actual'}>
           <MoneyInput value={balance} onChange={setBalance} />
         </Field>
-        {type === 'CREDIT' && <Field label="Cupo total"><MoneyInput value={limit} onChange={setLimit} /></Field>}
+        {type === 'CREDIT' && (
+          <>
+            <Field label="Cupo total"><MoneyInput value={limit} onChange={setLimit} /></Field>
+            <Field label="Pago mínimo del mes" hint="Lo dice tu extracto">
+              <MoneyInput value={minPayment} onChange={setMinPayment} />
+            </Field>
+            <Field label="Día límite de pago">
+              <Input type="number" min={1} max={31} inputMode="numeric" value={paymentDay} onChange={(e) => setPaymentDay(e.target.value)} placeholder="Ej: 15" />
+            </Field>
+          </>
+        )}
       </div>
       <Field label="Color">
         <input type="color" value={color} onChange={(e) => setColor(e.target.value)} className="h-9 w-16 bg-transparent cursor-pointer" />
@@ -438,10 +456,13 @@ export function ContributeModal({ goal, cards, onClose, onSaved }: { goal: Goal;
 }
 
 // ─── Pagar tarjeta de crédito ────────────────────────────────────
-export function PayCardModal({ card, cards, onClose, onSaved }: { card: FinanceCard; cards: FinanceCard[]; onClose: () => void; onSaved: () => void }) {
+export function PayCardModal({
+  card, cards, defaultAmount, onClose, onSaved,
+}: { card: FinanceCard; cards: FinanceCard[]; /** Monto sugerido (ej. el pago mínimo); por defecto, toda la deuda */ defaultAmount?: number; onClose: () => void; onSaved: () => void }) {
   const debt = Math.max(0, Math.round(Number(card.balance || 0)))
+  const minPay = Math.min(debt, Math.round(Number(card.min_payment || 0)))
   const debitCards = cards.filter((c) => c.type === 'DEBIT')
-  const [amount, setAmount] = useState(debt ? String(debt) : '')
+  const [amount, setAmount] = useState(defaultAmount ? String(Math.round(defaultAmount)) : debt ? String(debt) : '')
   const [fromId, setFromId] = useState(debitCards[0]?.id || '')
   const [date, setDate] = useState(toDateKey(new Date()))
   const { saving, run } = useSaver(() => { onSaved(); onClose() })
@@ -462,15 +483,25 @@ export function PayCardModal({ card, cards, onClose, onSaved }: { card: FinanceC
         </>
       }
     >
-      <p className="text-xs text-gray-400">Deuda actual: <span className="text-[#ff8fb1]">{formatCOP(debt)}</span></p>
+      <p className="text-xs text-gray-400">
+        Deuda actual: <span className="text-[#ff8fb1]">{formatCOP(debt)}</span>
+        {minPay > 0 && <> · pago mínimo: <span className="text-gray-200">{formatCOP(minPay)}</span></>}
+      </p>
       <Field label="Monto a pagar">
         <MoneyInput autoFocus value={amount} onChange={setAmount} />
       </Field>
-      {debt > 0 && value !== debt && (
-        <button type="button" onClick={() => setAmount(String(debt))} className="text-xs text-indigo-400 hover:text-indigo-300 -mt-2">
-          Pagar el total ({formatCOP(debt)})
-        </button>
-      )}
+      <div className="flex flex-wrap gap-x-4 gap-y-1 -mt-2">
+        {minPay > 0 && value !== minPay && (
+          <button type="button" onClick={() => setAmount(String(minPay))} className="text-xs text-indigo-400 hover:text-indigo-300">
+            Pagar el mínimo ({formatCOP(minPay)})
+          </button>
+        )}
+        {debt > 0 && value !== debt && (
+          <button type="button" onClick={() => setAmount(String(debt))} className="text-xs text-indigo-400 hover:text-indigo-300">
+            Pagar el total ({formatCOP(debt)})
+          </button>
+        )}
+      </div>
       <div className="grid grid-cols-2 gap-3">
         <Field label="Pagar desde">
           <Select value={fromId} onChange={(e) => setFromId(e.target.value)}>

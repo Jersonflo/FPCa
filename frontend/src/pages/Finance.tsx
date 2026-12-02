@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useMemo, useState, type ReactNode } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   PieChart, Pie, Cell, Tooltip, ResponsiveContainer,
@@ -6,12 +6,12 @@ import {
 } from 'recharts'
 import {
   CreditCard, TrendingUp, TrendingDown, Target, Plus, ChevronLeft, ChevronRight,
-  PiggyBank, Wallet, AlertTriangle, Check, CalendarClock, Banknote,
+  PiggyBank, Wallet, AlertTriangle, Check, CalendarClock, Banknote, Landmark,
 } from 'lucide-react'
 import { api, formatCOP, formatDate, parseDateKey, toDateKey } from '../lib/api'
 import {
-  CHART_COLORS, MONTHS_SHORT, TX_TYPES, isCash, monthsUntil,
-  type AccountKind, type FinanceCard, type Goal, type Recurring, type RecurringKind, type Stats, type Transaction, type TrendPoint, type TxType,
+  CHART_COLORS, MONTHS_SHORT, TX_TYPES, debtProgress, isCash, monthsUntil,
+  type AccountKind, type Debt, type FinanceCard, type Goal, type Recurring, type RecurringKind, type Stats, type Transaction, type TrendPoint, type TxType,
 } from '../lib/finance'
 import { dueDateKey } from '../lib/subscriptions'
 import { Card, ProgressBar } from '../components/ui'
@@ -19,6 +19,7 @@ import AnimatedNumber from '../components/AnimatedNumber'
 import AppIcon from '../components/AppIcon'
 import { CardModal, ContributeModal, GoalModal, PayCardModal, TransactionModal } from '../components/FinanceModals'
 import { RecurringModal } from '../components/RecurringModal'
+import { DebtModal, DebtPayModal } from '../components/DebtModals'
 
 const compact = (v: number) =>
   new Intl.NumberFormat('es-CO', { notation: 'compact', maximumFractionDigits: 1 }).format(v)
@@ -31,7 +32,9 @@ const tooltipStyle = {
 type ModalState =
   | { kind: 'tx'; tx?: Transaction; preset?: Recurring; date?: string }
   | { kind: 'card'; card?: FinanceCard; cardKind?: AccountKind }
-  | { kind: 'pay'; card: FinanceCard }
+  | { kind: 'pay'; card: FinanceCard; amount?: number }
+  | { kind: 'debt'; debt?: Debt }
+  | { kind: 'debtPay'; debt: Debt; date?: string }
   | { kind: 'goal'; goal?: Goal }
   | { kind: 'contribute'; goal: Goal }
   | { kind: 'recurring'; item?: Recurring; recurringKind?: RecurringKind }
@@ -46,14 +49,33 @@ type DueInfo = {
   days: number | null
 }
 
-function dueInfo(r: Recurring, year: number, month: number, todayKey: string, isCurrentMonth: boolean): DueInfo {
-  const payments = r.payments || []
-  const dueKey = r.pay_day ? dueDateKey(year, month, r.pay_day) : null
+/** Estado de un pago con día fijo en el mes visto (gasto mensual, cuota de deuda o pago mínimo) */
+function makeDue(payDay: number | null | undefined, paid: boolean, paidAmount: number, year: number, month: number, todayKey: string, isCurrentMonth: boolean): DueInfo {
+  const dueKey = payDay ? dueDateKey(year, month, payDay) : null
   const days = dueKey && isCurrentMonth
     ? Math.round((parseDateKey(dueKey).getTime() - parseDateKey(todayKey).getTime()) / 86_400_000)
     : null
-  return { paid: payments.length > 0, paidAmount: payments.reduce((s, p) => s + Number(p.amount), 0), dueKey, days }
+  return { paid, paidAmount, dueKey, days }
 }
+
+function dueInfo(r: Recurring, year: number, month: number, todayKey: string, isCurrentMonth: boolean): DueInfo {
+  const payments = r.payments || []
+  return makeDue(r.pay_day, payments.length > 0, payments.reduce((s, p) => s + Number(p.amount), 0), year, month, todayKey, isCurrentMonth)
+}
+
+/** Algo que hay que pagar este mes, venga de donde venga */
+type Obligation = { key: string; name: string; icon: ReactNode; amount: number; info: DueInfo; onPay: () => void }
+
+const DebtIcon = ({ size = 34 }: { size?: number }) => (
+  <span className="shrink-0 grid place-items-center text-[#ffb38a] bg-[#ffb38a]/12" style={{ width: size, height: size, borderRadius: Math.round(size * 0.28) }}>
+    <Landmark size={Math.round(size * 0.5)} />
+  </span>
+)
+const CardIcon = ({ color, size = 34 }: { color?: string; size?: number }) => (
+  <span className="shrink-0 grid place-items-center bg-white/[0.06]" style={{ width: size, height: size, borderRadius: Math.round(size * 0.28), color: color || '#6366f1' }}>
+    <CreditCard size={Math.round(size * 0.5)} />
+  </span>
+)
 
 function DueBadge({ info, pastMonth }: { info: DueInfo; pastMonth: boolean }) {
   if (info.paid) {
@@ -103,7 +125,13 @@ export default function FinancePage() {
     queryFn: () => api.get(`/api/finance/recurring?year=${year}&month=${month}`),
     retry: false,
   })
+  const { data: debts = [], isError: debtsError } = useQuery<Debt[]>({
+    queryKey: ['finance', 'debts'],
+    queryFn: () => api.get('/api/finance/debts'),
+    retry: false,
+  })
   const [showInactive, setShowInactive] = useState(false)
+  const [showPaidDebts, setShowPaidDebts] = useState(false)
 
   const refresh = () => qc.invalidateQueries({ queryKey: ['finance'] })
 
@@ -147,20 +175,68 @@ export default function FinancePage() {
   const monthlyExpenses = withDue.filter((x) => x.r.kind === 'EXPENSE')
   const subscriptions = withDue.filter((x) => x.r.kind === 'SUBSCRIPTION')
   const inactiveSubs = recurring.filter((r) => !r.active && r.kind === 'SUBSCRIPTION')
-  const committed = activeRecurring.reduce((s, r) => s + Number(r.amount || 0), 0)
-  const paidTotal = withDue.reduce((s, x) => s + (x.info.paid ? x.info.paidAmount : 0), 0)
-  const pendingRows = withDue
-    .filter((x) => !x.info.paid)
-    .sort((a, b) => (a.info.dueKey || '9999').localeCompare(b.info.dueKey || '9999'))
-  const pendingTotal = pendingRows.reduce((s, x) => s + Number(x.r.amount || 0), 0)
-  const overdue = pendingRows.filter((x) => x.info.days !== null && x.info.days < 0).length
   const subsMonthly = subscriptions.reduce((s, x) => s + Number(x.r.amount || 0), 0)
+  const inViewedMonth = (date: string) => date.slice(0, 7) === viewedKey
+  /** Fecha sugerida al pagar algo con día fijo en el mes visto */
+  const payDateFor = (payDay: number | null | undefined) =>
+    isCurrentMonth ? todayKey : payDay ? dueDateKey(year, month, payDay) : `${viewedKey}-01`
 
   /** Abre el formulario de movimiento listo para pagar este gasto mensual */
-  const payRecurring = (r: Recurring) => {
-    const date = isCurrentMonth ? todayKey : r.pay_day ? dueDateKey(year, month, r.pay_day) : `${viewedKey}-01`
-    setModal({ kind: 'tx', preset: r, date })
-  }
+  const payRecurring = (r: Recurring) => setModal({ kind: 'tx', preset: r, date: payDateFor(r.pay_day) })
+
+  // ─── Deudas y préstamos ───
+  const debtRows = debts.map((d) => {
+    const p = debtProgress(d)
+    const monthPaid = p.payments.filter((m) => inViewedMonth(m.date))
+    const info = makeDue(d.pay_day, monthPaid.length > 0, monthPaid.reduce((s, m) => s + Number(m.amount), 0), year, month, todayKey, isCurrentMonth)
+    return { d, p, info }
+  })
+  const openDebts = debtRows.filter((x) => !x.p.done)
+  const paidDebts = debtRows.filter((x) => x.p.done)
+  const iOwe = openDebts.filter((x) => x.d.direction === 'OWE').reduce((s, x) => s + x.p.remaining, 0)
+  const owedToMe = openDebts.filter((x) => x.d.direction === 'OWED').reduce((s, x) => s + x.p.remaining, 0)
+
+  // ─── Pago mínimo de tarjetas de crédito en el mes visto ───
+  // Cuenta como pago: un ingreso registrado en la tarjeta o una transferencia hacia ella
+  const cardPaidInMonth = (card: FinanceCard) =>
+    transactions
+      .filter((t) => (t.type === 'INCOME' && t.card_id === card.id) || (t.type === 'TRANSFER' && t.to_card_id === card.id))
+      .reduce((s, t) => s + Number(t.amount), 0)
+  const minPayments = cards
+    .filter((c) => c.type === 'CREDIT' && Number(c.min_payment) > 0)
+    .map((c) => {
+      const paidAmount = cardPaidInMonth(c)
+      const min = Number(c.min_payment)
+      // Sin deuda no hay nada que pagar; si ya pagó el mínimo o más, queda pagado
+      const paid = paidAmount >= min || Number(c.balance) <= 0
+      return { c, min, info: makeDue(c.payment_day, paid, paidAmount, year, month, todayKey, isCurrentMonth) }
+    })
+
+  // ─── Todo lo que hay que pagar este mes ───
+  const obligations: Obligation[] = [
+    ...withDue.map(({ r, info }) => ({
+      key: `r-${r.id}`, name: r.name, icon: <AppIcon domain={r.domain} name={r.name} size={24} />,
+      amount: Number(r.amount || 0), info, onPay: () => payRecurring(r),
+    })),
+    ...openDebts
+      .filter((x) => x.d.direction === 'OWE' && x.p.installment > 0)
+      .map(({ d, p, info }) => ({
+        key: `d-${d.id}`, name: `Cuota ${d.name}`, icon: <DebtIcon size={24} />,
+        amount: Math.min(p.installment, p.remaining), info,
+        onPay: () => setModal({ kind: 'debtPay', debt: d, date: payDateFor(d.pay_day) }),
+      })),
+    ...minPayments.map(({ c, min, info }) => ({
+      key: `c-${c.id}`, name: `Mínimo ${c.name}`, icon: <CardIcon color={c.color} size={24} />,
+      amount: min, info, onPay: () => setModal({ kind: 'pay', card: c, amount: min }),
+    })),
+  ]
+  const committed = obligations.reduce((s, o) => s + o.amount, 0)
+  const paidTotal = obligations.reduce((s, o) => s + (o.info.paid ? Math.min(o.info.paidAmount, o.amount) || o.amount : 0), 0)
+  const pendingRows = obligations
+    .filter((o) => !o.info.paid)
+    .sort((a, b) => (a.info.dueKey || '9999').localeCompare(b.info.dueKey || '9999'))
+  const pendingTotal = pendingRows.reduce((s, o) => s + o.amount, 0)
+  const overdue = pendingRows.filter((o) => o.info.days !== null && o.info.days < 0).length
 
   const recurringRow = ({ r, info }: { r: Recurring; info: DueInfo }) => {
     const card = cards.find((c) => c.id === r.card_id)
@@ -348,18 +424,18 @@ export default function FinancePage() {
             </span>
           }
         >
-          {recurringError ? (
+          {recurringError && obligations.length === 0 ? (
             <p className="text-xs text-gray-500 py-6 text-center">Ejecuta la migración de gastos mensuales en Supabase para activar esta sección.</p>
-          ) : activeRecurring.length === 0 ? (
+          ) : obligations.length === 0 ? (
             <div className="text-center py-6">
-              <p className="text-xs text-gray-500 mb-2">Agrega lo que pagas cada mes (arriendo, servicios, Netflix…) con su fecha de pago.</p>
+              <p className="text-xs text-gray-500 mb-2">Agrega lo que pagas cada mes (arriendo, servicios, Netflix, cuotas…) con su fecha de pago.</p>
               <button onClick={() => setModal({ kind: 'recurring', recurringKind: 'EXPENSE' })} className="text-xs text-indigo-400 hover:text-indigo-300">+ Agregar gasto mensual</button>
             </div>
           ) : (
             <div className="space-y-3">
               <div>
                 <div className="flex justify-between text-xs mb-1">
-                  <span className="text-gray-300">{withDue.length - pendingRows.length} de {withDue.length} pagados</span>
+                  <span className="text-gray-300">{obligations.length - pendingRows.length} de {obligations.length} pagados</span>
                   <span className="text-gray-400">{formatCOP(paidTotal)} / {formatCOP(committed)}</span>
                 </div>
                 <ProgressBar value={committed ? Math.round((paidTotal / committed) * 100) : 0} color="#98ffe8" />
@@ -370,17 +446,17 @@ export default function FinancePage() {
               ) : (
                 <div className="space-y-2 max-h-[150px] overflow-y-auto pr-1">
                   <p className="label-caps !text-[10px] text-gray-500 inline-flex items-center gap-1"><CalendarClock size={11} /> Próximos pagos</p>
-                  {pendingRows.slice(0, 5).map(({ r, info }) => (
-                    <div key={r.id} className="flex items-center gap-2.5">
-                      <AppIcon domain={r.domain} name={r.name} size={24} />
+                  {pendingRows.slice(0, 6).map((o) => (
+                    <button key={o.key} onClick={o.onPay} title="Pagar" className="w-full flex items-center gap-2.5 text-left rounded-lg hover:bg-white/[0.04] -mx-1 px-1 py-0.5">
+                      {o.icon}
                       <div className="min-w-0 flex-1">
-                        <p className="text-xs text-gray-200 truncate">{r.name}</p>
+                        <p className="text-xs text-gray-200 truncate">{o.name}</p>
                         <p className="text-[11px] text-gray-500">
-                          {info.dueKey ? formatDate(info.dueKey, { day: 'numeric', month: 'short' }) : 'Sin fecha'} · {formatCOP(r.amount)}
+                          {o.info.dueKey ? formatDate(o.info.dueKey, { day: 'numeric', month: 'short' }) : 'Sin fecha'} · {formatCOP(o.amount)}
                         </p>
                       </div>
-                      <DueBadge info={info} pastMonth={pastMonth} />
-                    </div>
+                      <DueBadge info={o.info} pastMonth={pastMonth} />
+                    </button>
                   ))}
                 </div>
               )}
@@ -443,6 +519,99 @@ export default function FinancePage() {
           </Card>
         </div>
       )}
+
+      {/* Deudas y préstamos */}
+      <Card
+        title={`Deudas y préstamos${openDebts.length ? ` (${openDebts.length})` : ''}`}
+        action={!debtsError && <button onClick={() => setModal({ kind: 'debt' })} className="text-xs text-indigo-400 hover:text-indigo-300">+ Agregar</button>}
+      >
+        {debtsError ? (
+          <p className="text-xs text-gray-500 py-6 text-center">Ejecuta la migración de deudas (supabase-migration-2026-12-02.sql) en Supabase para activar esta sección.</p>
+        ) : debts.length === 0 ? (
+          <div className="text-center py-6">
+            <p className="text-xs text-gray-500 mb-1">Préstamos que debes (banco, una persona…) o plata que prestaste.</p>
+            <p className="text-[11px] text-gray-500">Un préstamo no es un ingreso: la plata entra a tu cuenta, pero queda como deuda.</p>
+          </div>
+        ) : (
+          <>
+            {(iOwe > 0 || owedToMe > 0) && (
+              <div className="grid grid-cols-2 gap-2 mb-3 text-xs">
+                <div className="bg-gray-800/60 rounded-lg p-2">
+                  <span className="text-gray-400">Debes</span>
+                  <p className={`font-medium ${iOwe > 0 ? 'text-[#ff8fb1]' : 'text-white'}`}>{formatCOP(iOwe)}</p>
+                </div>
+                <div className="bg-gray-800/60 rounded-lg p-2">
+                  <span className="text-gray-400">Te deben</span>
+                  <p className={`font-medium ${owedToMe > 0 ? 'text-[#98ffe8]' : 'text-white'}`}>{formatCOP(owedToMe)}</p>
+                </div>
+              </div>
+            )}
+            <div className="grid grid-cols-[minmax(0,1fr)] lg:grid-cols-2 gap-x-6 divide-y divide-gray-800 lg:divide-y-0">
+              {openDebts.map(({ d, p, info }) => {
+                const owe = d.direction === 'OWE'
+                return (
+                  <div key={d.id} className="py-3">
+                    <div className="flex items-center gap-3">
+                      <button onClick={() => setModal({ kind: 'debt', debt: d })} className="flex items-center gap-3 min-w-0 flex-1 text-left group">
+                        <DebtIcon />
+                        <div className="min-w-0">
+                          <p className="text-sm text-white truncate group-hover:text-indigo-300">{d.name}</p>
+                          <p className="text-xs text-gray-500 truncate">
+                            {owe ? 'Debes' : 'Te debe'}{d.counterparty ? ` · ${d.counterparty}` : ''}
+                            {d.pay_day ? ` · día ${d.pay_day}` : ''}
+                          </p>
+                        </div>
+                      </button>
+                      <div className="text-right shrink-0">
+                        <p className={`text-sm ${owe ? 'text-[#ff8fb1]' : 'text-[#98ffe8]'}`}>{formatCOP(p.remaining)}</p>
+                        <p className="text-[11px] text-gray-500">{owe ? 'por pagar' : 'por cobrar'}</p>
+                      </div>
+                    </div>
+                    <div className="mt-2">
+                      <ProgressBar value={p.pct} color={owe ? '#ffb38a' : '#98ffe8'} />
+                      <div className="flex justify-between items-center gap-2 mt-1">
+                        <p className="text-[11px] text-gray-500 truncate">
+                          {formatCOP(p.paid)} de {formatCOP(p.total)}
+                          {d.installments && p.installmentsPaid !== null && ` · ${p.installmentsPaid}/${d.installments} cuotas`}
+                          {p.installment > 0 && ` · cuota ${formatCOP(p.installment)}`}
+                        </p>
+                        <span className="flex items-center gap-2 shrink-0">
+                          {d.pay_day && <DueBadge info={info} pastMonth={pastMonth} />}
+                          <button
+                            onClick={() => setModal({ kind: 'debtPay', debt: d, date: payDateFor(d.pay_day) })}
+                            className="text-[11px] font-medium px-2.5 py-1 rounded-full border border-gray-700 text-gray-200 hover:bg-white/[0.06] hover:border-gray-600 transition-colors"
+                          >
+                            {owe ? 'Pagar cuota' : 'Abono'}
+                          </button>
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+            {openDebts.length === 0 && <p className="text-xs text-[#98ffe8] inline-flex items-center gap-1"><Check size={13} /> Sin deudas pendientes</p>}
+            {paidDebts.length > 0 && (
+              <div className="mt-2 border-t border-gray-800 pt-2">
+                <button onClick={() => setShowPaidDebts((v) => !v)} className="text-xs text-gray-400 hover:text-gray-200">
+                  {showPaidDebts ? 'Ocultar' : 'Ver'} {paidDebts.length} saldada{paidDebts.length > 1 ? 's' : ''}
+                </button>
+                {showPaidDebts && (
+                  <div className="mt-2 space-y-1.5">
+                    {paidDebts.map(({ d, p }) => (
+                      <button key={d.id} onClick={() => setModal({ kind: 'debt', debt: d })} className="flex items-center gap-2.5 w-full text-left opacity-60 hover:opacity-100">
+                        <DebtIcon size={24} />
+                        <span className="text-xs text-gray-300 flex-1 truncate">{d.name}</span>
+                        <span className="text-[11px] text-[#98ffe8] inline-flex items-center gap-1"><Check size={11} /> {formatCOP(p.total)}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </>
+        )}
+      </Card>
 
       {/* Tendencia */}
       <Card title="Últimos 6 meses">
@@ -594,11 +763,25 @@ export default function FinancePage() {
                       </span>
                     </div>
                   )}
+                  {(() => {
+                    const mp = minPayments.find((m) => m.c.id === card.id)
+                    if (!mp || Number(card.balance) <= 0) return null
+                    return (
+                      <div className="mt-1.5 flex justify-between items-center gap-2 text-xs">
+                        <span className="text-gray-400">
+                          Pago mínimo {formatCOP(mp.min)}
+                          {card.payment_day && <span className="text-gray-500"> · día {card.payment_day}</span>}
+                        </span>
+                        <DueBadge info={mp.info} pastMonth={pastMonth} />
+                      </div>
+                    )
+                  })()}
                   {card.type === 'CREDIT' && Number(card.balance) > 0 && (
                     <button
                       onClick={(e) => {
                         e.stopPropagation()
-                        setModal({ kind: 'pay', card })
+                        const mp = minPayments.find((m) => m.c.id === card.id)
+                        setModal({ kind: 'pay', card, amount: mp && !mp.info.paid ? mp.min : undefined })
                       }}
                       className="mt-2.5 w-full text-xs font-medium py-1.5 rounded-full border border-gray-700 text-gray-200 hover:bg-white/[0.06] hover:border-gray-600 transition-colors"
                     >
@@ -651,7 +834,12 @@ export default function FinancePage() {
               </div>
               <span
                 className="text-sm font-medium shrink-0 ml-2"
-                style={{ color: t.type === 'INCOME' ? '#98ffe8' : t.type === 'SAVINGS' ? '#9aa5f0' : t.type === 'TRANSFER' ? TX_TYPES.TRANSFER.color : '#ff8fb1' }}
+                style={{
+                  color: t.type === 'INCOME' ? '#98ffe8'
+                    : t.type === 'SAVINGS' ? '#9aa5f0'
+                    : t.type === 'TRANSFER' || t.type === 'LOAN_IN' || t.type === 'LOAN_OUT' ? TX_TYPES[t.type].color
+                    : '#ff8fb1',
+                }}
               >
                 {TX_TYPES[t.type].sign}{formatCOP(t.amount)}
               </span>
@@ -676,7 +864,13 @@ export default function FinancePage() {
       {modal?.kind === 'card' && (
         <CardModal card={modal.card} initialKind={modal.cardKind} onClose={() => setModal(null)} onSaved={refresh} />
       )}
-      {modal?.kind === 'pay' && <PayCardModal card={modal.card} cards={cards} onClose={() => setModal(null)} onSaved={refresh} />}
+      {modal?.kind === 'pay' && (
+        <PayCardModal card={modal.card} cards={cards} defaultAmount={modal.amount} onClose={() => setModal(null)} onSaved={refresh} />
+      )}
+      {modal?.kind === 'debt' && <DebtModal debt={modal.debt} cards={cards} onClose={() => setModal(null)} onSaved={refresh} />}
+      {modal?.kind === 'debtPay' && (
+        <DebtPayModal debt={modal.debt} cards={cards} defaultDate={modal.date} onClose={() => setModal(null)} onSaved={refresh} />
+      )}
       {modal?.kind === 'goal' && (
         <GoalModal goal={modal.goal} suggestedEmergency={avgExpenses * 6 || undefined} onClose={() => setModal(null)} onSaved={refresh} />
       )}
